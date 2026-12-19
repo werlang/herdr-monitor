@@ -4,7 +4,7 @@
   "title": "Herdr Monitor",
   "description": "CPU, memory and disk of Herdr's agents, mods and leftover processes",
   "place": "none",
-  "overlay": { "kind": "dialog", "width": 860, "height": 680 },
+  "overlay": { "kind": "dialog", "width": 720, "height": 640 },
   "palette": [
     { "title": "Herdr Monitor", "command": "mod.open", "args": { "name": "herdr-monitor" }, "words": "system cpu memory disk process agents mods task manager" },
     { "title": "Herdr Monitor in a tab", "command": "tab.new", "args": { "name": "Monitor", "mod": "herdr-monitor" }, "words": "system cpu memory disk process" }

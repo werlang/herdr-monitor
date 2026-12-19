@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, appHome, checking, closeOverlay, exec, layout, machines, nextCommand, panes, props, readTextFile, run, settings, spaces, terminals, theme, window } from "herdr";
-import { addressOn, bytes, commandName, duration, findings, groupProcesses, LIMITS, modProblems, modsInUse, percent, placeOf, totals, withRates } from "./logic.js";
+import { addressOn, bytes, byUse, commandName, cpuLevel, duration, groupProcesses, LIMITS, modProblems, modsInUse, percent, placeOf, problems, totals, withRates } from "./logic.js";
 import { startCapture } from "./profiler.js";
 
 const POLL_MS = 3000;
@@ -9,24 +9,22 @@ const POLL_MS = 3000;
 const SLOW_EVERY = 5;
 const CAPTURE_MS = 10_000;
 const CONFIRM_MS = 4000;
-const TABS = [["agents", "Agents"], ["mods", "Mods"], ["background", "Background"]];
-const PLACES = {
-  chat: "Agent Chat",
-  hidden: "Hidden",
-  lost: "Hidden · chat closed",
-  unknown: "Layout not loaded",
-};
+const TABS = [["overview", "Overview"], ["mods", "Mods"]];
+const PLACES = { hidden: "Hidden", lost: "Hidden", unknown: "Layout not loaded" };
+/** Disk activity below this is background noise, not shown in rows. */
+const QUIET_DISK = 10 * 1024;
 
 const sampler = () => `${appHome()}/mods/herdr-monitor/sampler.py`;
 
 export default class HerdrMonitor extends View {
   init(_props, cx) {
-    this.tab = "agents";
-    this.sort = "cpu";
+    this.tab = "overview";
     this.open = new Set();
     /** Machine name ("" is this computer) -> { reading, rows, error }. */
     this.machines = new Map();
     this.storage = null;
+    /** Herdr's last CPU figures: one peak is not a problem, a run of them is. */
+    this.recent = [];
     this.polls = 0;
     this.busy = false;
     this.capture = null;
@@ -51,9 +49,15 @@ export default class HerdrMonitor extends View {
       this.tab = "mods";
       this.measure(cx);
     } else if (TABS.some(([id]) => id === name)) {
-      this.tab = name;
-      cx.notify();
+      this.select(name, cx);
     }
+  }
+
+  /** Switches tabs; the first visit to Mods measures them, since that is what it's for. */
+  select(tab, cx) {
+    this.tab = tab;
+    if (tab === "mods" && !this.measured && !this.measureError) this.measure(cx);
+    cx.notify();
   }
 
   close() {
@@ -82,6 +86,7 @@ export default class HerdrMonitor extends View {
         await Promise.all([this.read(null, slow), ...others.map((m) => this.read(m.name, false))]);
       } finally {
         this.busy = false;
+        this.recent = [...this.recent, this.model().herdr?.cpu ?? 0].slice(-3);
         cx.notify();
       }
     });
@@ -108,25 +113,34 @@ export default class HerdrMonitor extends View {
   model() {
     const world = { panes: panes(), spaces: spaces(), terminals: terminals() };
     const known = new Map(agents().map((a) => [a.address, a]));
-    const model = { agents: [], detached: [], app: null, core: null, errors: [] };
+    const model = { agents: [], detached: [], herdr: null, errors: [] };
     for (const [key, { rows, error }] of this.machines) {
       const machine = key || null;
       if (error) model.errors.push(`${machine ?? "This computer"}: ${error}`);
-      const local = (address) => address.slice(machine ? machine.length + 1 : 0);
       const here = world.terminals.filter((t) => (t.address.includes("/") ? t.address.split("/")[0] : "") === key);
       const groups = groupProcesses(rows, here);
+      const live = new Set(here.filter((t) => t.state === "live").map((t) => t.address));
+      for (const { root, processes } of groups.detached.values()) {
+        const terminal = addressOn(machine, root.detached);
+        if (live.has(terminal)) {
+          // Left the process tree, but its terminal is open: part of its cost.
+          groups.terminals.set(terminal, [...(groups.terminals.get(terminal) ?? []), ...processes]);
+          continue;
+        }
+        model.detached.push({ ...totals(processes), kind: "detached", id: `${key}:${root.pid}:${root.start}`, name: commandName(root.args), age: root.age, terminal, machine, root, processes });
+      }
       for (const terminal of here) {
         if (terminal.state !== "live") continue;
         const processes = groups.terminals.get(terminal.address) ?? [];
         const agent = known.get(terminal.address);
         const place = placeOf(terminal, world);
-        const status = agent?.status ?? (typeof terminal.status === "string" ? terminal.status : terminal.status?.state) ?? null;
         model.agents.push({
           ...totals(processes),
+          kind: "agent",
           id: terminal.address,
-          name: place.pane?.name || terminal.name || terminal.title || terminal.program?.name || local(terminal.address),
+          name: place.pane?.name || terminal.name || terminal.title || terminal.program?.name || terminal.address,
           program: terminal.program?.name ?? terminal.argv?.[0] ?? "",
-          status,
+          status: agent?.status ?? (typeof terminal.status === "string" ? terminal.status : terminal.status?.state) ?? null,
           statusMs: terminal.status_ms ?? null,
           created: terminal.created_ms,
           where: this.whereLabel(place, world),
@@ -135,27 +149,17 @@ export default class HerdrMonitor extends View {
           processes,
         });
       }
-      for (const { root, processes } of groups.detached.values()) {
-        const terminal = addressOn(machine, root.detached);
-        model.detached.push({
-          ...totals(processes),
-          id: `${key}:${root.pid}:${root.start}`,
-          name: commandName(root.args),
-          age: root.age,
-          terminal,
-          ended: !here.some((t) => t.address === terminal && t.state === "live"),
-          machine,
-          root,
-          processes,
-        });
-      }
-      if (!machine) {
-        const own = groups.app.filter((p) => p.role === "app");
-        model.app = { ...totals(own), spawned: totals(own).cpu == null ? null : own.reduce((n, p) => n + (p.spawned ?? 0), 0), children: groups.app.filter((p) => p.role !== "app") };
-        model.core = { ...totals(groups.core), processes: groups.core };
+      if (!machine && rows.length) {
+        const own = [...groups.app, ...groups.core];
+        const window = groups.app.filter((p) => p.role === "app");
+        const sum = totals(own);
+        const spawned = window.reduce((n, p) => n + (p.spawned ?? 0), 0);
+        model.herdr = { ...sum, cpu: sum.cpu == null ? null : sum.cpu + spawned, kind: "herdr", id: "herdr", name: "Herdr", machine, window: totals(window), spawned, core: totals(groups.core) };
       }
     }
-    model.findings = findings({ ...model, now: Date.now() });
+    model.problems = problems({ ...model, herdr: this.recent.length === 3 ? { cpu: Math.min(...this.recent) } : null, now: Date.now() });
+    const local = [...model.agents, ...model.detached, ...(model.herdr ? [model.herdr] : [])].filter((i) => !i.machine);
+    model.total = totals(local);
     return model;
   }
 
@@ -165,7 +169,7 @@ export default class HerdrMonitor extends View {
     if (!pane) return PLACES[place.kind] ?? "";
     for (const space of world.spaces) {
       const tab = space.tabs.find((candidate) => candidate.id === pane.tab);
-      if (tab) return `${space.name} / ${tab.name}${place.kind === "chat" ? " · Agent Chat" : ""}`;
+      if (tab) return `${space.name} / ${tab.name}`;
     }
     return PLACES[place.kind] ?? "";
   }
@@ -246,7 +250,7 @@ export default class HerdrMonitor extends View {
   render(_cx) {
     const t = theme();
     const model = this.model();
-    const ready = this.machines.get("")?.reading;
+    const ready = Boolean(this.machines.get("")?.reading);
     return v_flex()
       .id("herdr-monitor")
       .size_full()
@@ -257,77 +261,51 @@ export default class HerdrMonitor extends View {
         this.width = size.width / (settings().zoom || 1);
         cx.notify();
       })
-      .child(this.header(t, model))
-      .when(model.findings.length > 0, (el) => el.child(this.attention(t, model.findings)))
-      .child(this.tabs(t, model))
+      .child(this.header(t, model, ready))
+      .child(this.tabs(t))
       .child(
         v_flex().id("hm-body").flex_1().min_h(0).overflow_y_scrollbar().px(16).pb(16)
           .when(Boolean(this.notice), (el) => el.child(this.note(t, this.notice)))
           .children(model.errors.map((e) => this.note(t, e, t.blocked)))
-          .when(!ready && !model.errors.length, (el) => el.child(this.note(t, "Reading processes…")))
-          .when(Boolean(ready) && this.tab === "agents", (el) => el.children(this.agentRows(t, model)))
-          .when(this.tab === "mods", (el) => el.children(this.modRows(t)))
-          .when(Boolean(ready) && this.tab === "background", (el) => el.children(this.backgroundRows(t, model))),
+          .children(this.tab === "mods" ? this.modRows(t) : ready ? this.overviewRows(t, model) : []),
       );
   }
 
-  header(t, model) {
-    const all = totals((this.machines.get("")?.rows ?? []));
-    const hidden = model.agents.filter((a) => ["hidden", "lost"].includes(a.place.kind)).length;
-    const left = model.detached.filter((d) => d.ended).length;
-    const stat = (label, value, warn = false) =>
-      v_flex().gap(2)
-        .child(div().text_size(11).text_color(t.muted).child(label))
-        .child(div().text_size(17).font_semibold().text_color(warn ? t.blocked : t.foreground).child(value));
-    return h_flex().flex_none().flex_wrap().px(16).pt(16).pb(12).gap(28)
-      .child(stat("CPU", percent(all.cpu)))
-      .child(stat("Memory", bytes(all.mem)))
-      .child(stat("Disk", all.read == null ? "–" : `${bytes(all.read + (all.written ?? 0))}/s`))
-      .child(stat("Hidden", String(hidden), hidden > 0))
-      .child(stat("Left behind", String(left), left > 0));
+  /** The answer first: is anything wrong, then how much Herdr uses here. */
+  header(t, model, ready) {
+    const count = model.problems.size;
+    const worst = Math.max(0, ...[...model.problems.values()].map((p) => p.level));
+    const { cpu, mem, read, written } = model.total;
+    const known = cpu != null;
+    const figure = (label, value, color = t.foreground) =>
+      v_flex().flex_none().items_end().gap(1)
+        .child(div().font_semibold().text_size(15).text_color(color).child(value))
+        .child(div().text_size(11).text_color(t.muted).child(label));
+    return h_flex().flex_none().px(16).pt(16).pb(10).gap(22).items_center()
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().truncate().text_size(16).font_semibold()
+          .text_color(worst > 1 ? t.blocked : worst ? t.working : t.foreground)
+          .child(!ready ? "Reading processes…" : count ? `${count} ${count === 1 ? "thing needs" : "things need"} a look` : "Everything looks fine"))
+        .child(div().truncate().text_size(12).text_color(t.muted).child("Used by Herdr on this computer")))
+      .child(figure("CPU", percent(cpu), [t.foreground, t.working, t.blocked][cpuLevel(cpu)]))
+      .child(figure("Memory", ready ? bytes(mem) : "–"))
+      .child(figure("Disk", known ? `${bytes((read ?? 0) + (written ?? 0))}/s` : "–"));
   }
 
-  attention(t, list) {
-    const most = this.open.has("findings") ? list.length : 3;
-    return v_flex().flex_none().mx(16).mb(12).px(12).py(8).gap(6).rounded(8).bg(t.raised)
-      .children(list.slice(0, most).map((f, i) =>
-        h_flex().id(`hm-f-${i}`).gap(8).items_center().cursor_pointer()
-          .on_click((_e, cx) => this.reveal(f.id, cx))
-          .child(div().flex_none().w(7).h(7).rounded(4).bg(f.level > 1 ? t.blocked : t.working))
-          .child(div().flex_none().max_w(420).truncate().child(f.text))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(f.why))))
-      .when(list.length > 3, (el) => el.child(
-        div().id("hm-f-more").cursor_pointer().text_size(12).text_color(t.accent)
-          .on_click((_e, cx) => this.toggle("findings", cx))
-          .child(most > 3 ? "Show less" : `Show ${list.length - 3} more`)));
-  }
-
-  /** Opens the tab and the row a warning is about. */
-  reveal(id, cx) {
-    this.tab = id === "app" ? "mods" : id.includes(":") ? "background" : "agents";
-    this.open.add(id);
-    cx.notify();
-  }
-
-  tabs(t, model) {
-    const counts = { agents: model.agents.length, background: model.detached.length };
+  tabs(t) {
     return h_flex().flex_none().px(16).gap(18).border_b(1).border_color(t.border)
       .children(TABS.map(([id, label]) => {
         const on = this.tab === id;
-        return h_flex().id(`hm-tab-${id}`).gap(6).py(8).cursor_pointer()
+        return div().id(`hm-tab-${id}`).py(7).cursor_pointer().font_medium()
           .border_b(2).border_color(on ? t.accent : t.surface)
           .text_color(on ? t.foreground : t.muted)
-          .on_click((_e, cx) => {
-            this.tab = id;
-            cx.notify();
-          })
-          .child(div().font_medium().child(label))
-          .when(counts[id] > 0, (el) => el.child(div().text_color(t.dim).child(String(counts[id]))));
+          .on_click((_e, cx) => this.select(id, cx))
+          .child(label);
       }));
   }
 
   note(t, text, color = t.muted) {
-    return div().py(8).text_size(12).text_color(color).child(text);
+    return div().py(6).text_size(12).text_color(color).child(text);
   }
 
   button(t, id, label, onClick, color = t.foreground) {
@@ -349,184 +327,182 @@ export default class HerdrMonitor extends View {
     return this.width === 0 || this.width > 560;
   }
 
-  headings(t, first, columns) {
-    return h_flex().flex_none().pt(12).pb(6).gap(8).text_size(11).text_color(t.muted)
-      .child(div().flex_1().min_w(0).child(first))
-      .children(columns.map(([key, label, width]) =>
-        h_flex().id(`hm-h-${first}-${key}`).flex_none().w(width).justify_end()
-          .when(Boolean(key), (el) => el.cursor_pointer().text_color(this.sort === key ? t.foreground : t.muted)
-            .on_click((_e, cx) => {
-              this.sort = key;
-              cx.notify();
-            }))
-          .child(label)));
+  headings(t, title, columns) {
+    return h_flex().flex_none().pt(14).pb(4).gap(8).text_size(11).text_color(t.muted)
+      .child(div().flex_1().min_w(0).font_semibold().text_size(12).child(title))
+      .children(columns.map(([label, width]) => h_flex().flex_none().w(width).justify_end().child(label)));
   }
 
-  usageColumns() {
-    return [["cpu", "CPU", 60], ["mem", "Memory", 76], ...(this.wide() ? [["disk", "Disk", 92]] : [])];
-  }
-
-  disk(item) {
-    return item.read == null && item.written == null ? null : (item.read ?? 0) + (item.written ?? 0);
+  usageHeadings(t, title) {
+    return this.headings(t, title, [["CPU", 52], ["Memory", 70], ...(this.wide() ? [["Disk", 82]] : [])]);
   }
 
   usageCells(t, item) {
-    const disk = this.disk(item);
+    const disk = (item.read ?? 0) + (item.written ?? 0);
     return [
-      this.cell(t, percent(item.cpu), 60, item.cpu > LIMITS.busyCpu ? t.blocked : item.cpu > LIMITS.restingCpu ? t.working : t.foreground),
-      this.cell(t, bytes(item.mem), 76, item.mem > LIMITS.memory ? t.working : t.foreground),
-      ...(this.wide() ? [this.cell(t, disk == null ? "–" : `${bytes(disk)}/s`, 92, disk > 0 ? t.foreground : t.dim)] : []),
+      this.cell(t, percent(item.cpu), 52, item.cpu > LIMITS.busyCpu ? t.blocked : item.cpu > LIMITS.restingCpu ? t.working : item.cpu >= 1 ? t.foreground : t.dim),
+      this.cell(t, item.mem ? bytes(item.mem) : "–", 70, item.mem > LIMITS.memory ? t.working : t.foreground),
+      ...(this.wide() ? [this.cell(t, disk > QUIET_DISK ? `${bytes(disk)}/s` : "–", 82, disk > QUIET_DISK ? t.foreground : t.dim)] : []),
     ];
   }
 
-  sorted(list) {
-    const value = (item) => (this.sort === "mem" ? item.mem : this.sort === "disk" ? this.disk(item) : item.cpu) ?? -1;
-    return [...list].sort((a, b) => value(b) - value(a) || b.mem - a.mem);
-  }
-
-  /** One expandable line: a title over its details, and figures on the right. */
-  row(t, { id, dot, title, badge, detail, detailColor, cells, body }) {
+  /** One line: a title over its details, figures on the right; a click opens `body`. */
+  row(t, { id, dot, title, badge, detail, detailColor, actions = [], cells, body }) {
     const open = this.open.has(id);
     return v_flex().flex_none().border_b(1).border_color(t.border)
       .child(
-        h_flex().id(`hm-r-${id}`).py(7).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+        h_flex().id(`hm-r-${id}`).py(6).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.toggle(id, cx))
           .child(svg(`mods/herdr-monitor/chevron-${open ? "down" : "right"}.svg`).flex_none().size(10).text_color(t.dim))
-          .when(Boolean(dot), (el) => el.child(div().flex_none().w(8).h(8).rounded(4).bg(dot)))
+          .child(div().flex_none().w(8).h(8).rounded(4).when(Boolean(dot), (el) => el.bg(dot)))
           .child(v_flex().flex_1().min_w(0).gap(1)
             .child(h_flex().gap(6).items_center().min_w(0)
               .child(div().min_w(0).truncate().child(title))
               .when(Boolean(badge), (el) => el.child(div().flex_none().px(5).rounded(4).bg(t.raised).text_size(11).text_color(t.muted).child(badge))))
-            .child(div().truncate().text_size(12).text_color(detailColor ?? t.muted).child(detail)))
+            .when(Boolean(detail), (el) => el.child(div().truncate().text_size(12).text_color(detailColor ?? t.muted).child(detail))))
+          .children(actions)
           .children(cells))
-      .when(open, (el) => el.child(v_flex().pl(18).pb(10).gap(6).children(body())));
+      .when(open, (el) => el.child(v_flex().pl(34).pb(10).gap(5).children(body())));
   }
 
-  processList(t, processes) {
-    return this.sorted(processes).slice(0, 12).map((p) =>
-      h_flex().gap(8).text_size(12).text_color(t.muted)
-        .child(div().flex_none().w(58).text_color(t.dim).child(String(p.pid)))
-        .child(div().flex_1().min_w(0).truncate().child(commandName(p.args)))
-        .children(this.usageCells(t, p)));
+  detailLine(t, label, item) {
+    return h_flex().gap(8).text_size(12).text_color(t.muted)
+      .child(div().flex_1().min_w(0).truncate().child(label))
+      .children(this.usageCells(t, item));
   }
 
-  agentRows(t, model) {
-    if (!model.agents.length) return [this.note(t, "No terminals are running.")];
-    return [
-      this.headings(t, "Terminal", this.usageColumns()),
-      ...this.sorted(model.agents).map((a) => {
-        const unseen = ["hidden", "lost"].includes(a.place.kind);
-        return this.row(t, {
-          id: a.id,
-          dot: t[a.status] ?? t.unknown,
-          title: a.name,
-          badge: a.machine,
-          detail: [a.program, a.where, a.status].filter(Boolean).join(" · "),
-          detailColor: unseen ? t.blocked : t.muted,
-          cells: this.usageCells(t, a),
-          body: () => [
-            div().text_size(12).text_color(t.muted).child(`${a.id} · open for ${duration((Date.now() - a.created) / 1000)} · ${a.count} processes`),
-            ...this.processList(t, a.processes),
-            h_flex().gap(8).pt(4)
-              .child(this.button(t, `hm-show-${a.id}`, unseen ? "Peek" : "Show", () => this.show(a)))
-              .child(this.button(t, `hm-end-${a.id}`, this.confirming === a.id ? "Click again to end it" : "End terminal",
-                (cx) => this.confirm(a.id, () => run("terminal.kill", { terminal: a.id }), cx), t.blocked)),
-          ],
-        });
-      }),
-    ];
+  endButton(t, item) {
+    const act = item.kind === "detached" ? (cx) => this.endDetached(item, cx) : () => run("terminal.kill", { terminal: item.id });
+    return this.button(t, `hm-end-${item.id}`, this.confirming === item.id ? "Click to confirm" : "End", (cx) => this.confirm(item.id, () => act(cx), cx), t.blocked);
+  }
+
+  /** What can be done about a row, in words that say where it leads. */
+  actions(t, item) {
+    if (item.kind === "herdr") return [this.button(t, "hm-mods", "See mods", (cx) => this.select("mods", cx))];
+    if (item.kind === "detached") return [this.endButton(t, item)];
+    const seen = ["pane", "chat"].includes(item.place.kind);
+    return [this.button(t, `hm-show-${item.id}`, seen ? "Go to" : "Peek", () => this.show(item)), this.endButton(t, item)];
+  }
+
+  itemRow(t, item, problem) {
+    const details = {
+      agent: () => [item.status, item.where !== item.name && item.where].filter(Boolean).join(" · ") || item.program,
+      detached: () => "",
+      herdr: () => "The window, its mods and the terminal server",
+    };
+    return this.row(t, {
+      id: item.id,
+      dot: problem ? (problem.level > 1 ? t.blocked : t.working) : null,
+      title: item.name,
+      badge: item.machine,
+      detail: problem ? problem.reasons.join(" · ") : details[item.kind](),
+      detailColor: problem?.level > 1 ? t.blocked : problem ? t.working : t.muted,
+      // Beside the problem, where they're needed; elsewhere only once opened.
+      actions: problem && this.wide() ? this.actions(t, item) : [],
+      cells: this.usageCells(t, item),
+      body: () => this.itemBody(t, item, Boolean(problem) && this.wide()),
+    });
+  }
+
+  itemBody(t, item, actionsShown) {
+    const facts = {
+      agent: () => `${item.program} · ${item.id} · open for ${duration((Date.now() - item.created) / 1000)}`,
+      detached: () => `Started in ${item.terminal} · process ${item.root.pid}`,
+    };
+    const lines = item.kind === "herdr"
+      ? [
+        this.detailLine(t, "Window and mods", item.window),
+        this.detailLine(t, "Short commands run by mods (git, ssh…)", { cpu: item.spawned }),
+        this.detailLine(t, "Terminal server", item.core),
+        ...(this.storage ? [this.note(t, `Shared state on disk: ${bytes(this.storage.shared.size)}`)] : []),
+      ]
+      : [
+        div().text_size(12).text_color(t.muted).child(facts[item.kind]()),
+        ...[...item.processes].sort(byUse).slice(0, 8).map((p) => this.detailLine(t, commandName(p.args), p)),
+        ...(item.processes.length > 8 ? [div().text_size(12).text_color(t.dim).child(`and ${item.processes.length - 8} more processes`)] : []),
+      ];
+    return [...lines, ...(actionsShown ? [] : [h_flex().gap(8).pt(4).children(this.actions(t, item))])];
+  }
+
+  overviewRows(t, model) {
+    const all = [...model.agents, ...model.detached, ...(model.herdr ? [model.herdr] : [])].sort(byUse);
+    const bad = all.filter((i) => model.problems.has(i.id)).sort((a, b) => model.problems.get(b.id).level - model.problems.get(a.id).level);
+    const fine = all.filter((i) => !model.problems.has(i.id));
+    const section = (title, list) => (list.length ? [this.usageHeadings(t, title), ...list.map((i) => this.itemRow(t, i, model.problems.get(i.id)))] : []);
+    return [...section("Needs a look", bad), ...section("Running normally", fine)];
   }
 
   modRows(t) {
     const copies = modsInUse(layout(), panes());
-    const measured = new Map((this.measured?.mods ?? []).map((m) => [m.name, m]));
+    const m = this.measured;
+    const measured = new Map((m?.mods ?? []).map((mod) => [mod.name, mod]));
     const shared = new Map();
     for (const [key, size] of this.storage?.shared.keys ?? []) {
       const owner = key.split(".")[0];
-      shared.set(owner, [...(shared.get(owner) ?? []), `${key} ${bytes(size)}`]);
+      shared.set(owner, (shared.get(owner) ?? 0) + size);
     }
-    const names = [...new Set([...copies.keys(), ...measured.keys()])];
     const info = (name) => this.storage?.mods[name] ?? { data: 0, timers: [] };
-    names.sort((a, b) => (measured.get(b)?.scriptPercent ?? 0) - (measured.get(a)?.scriptPercent ?? 0)
-      || (measured.get(b)?.execs ?? 0) - (measured.get(a)?.execs ?? 0)
-      || (info(a).timers[0] ?? Infinity) - (info(b).timers[0] ?? Infinity));
-    const m = this.measured;
-    const columns = [[null, "CPU", 56], [null, "Wakes", 60], [null, "Redraws", 64], [null, "Commands", 76]];
+    const trouble = (name) => (measured.has(name) ? modProblems(measured.get(name)) : []);
+    const names = [...new Set([...copies.keys(), ...measured.keys()])].sort((a, b) =>
+      trouble(b).length - trouble(a).length || (measured.get(b)?.scriptPercent ?? 0) - (measured.get(a)?.scriptPercent ?? 0) || a.localeCompare(b));
+    const isQuiet = (name) => !trouble(name).length && !((measured.get(name)?.scriptPercent ?? 0) >= 0.1);
+    const quiet = m ? names.filter(isQuiet) : [];
+    const showAll = this.open.has("quiet-mods");
+    const status = this.capture ? `Measuring for ${CAPTURE_MS / 1000} seconds. Keep using Herdr as usual.`
+      : m ? `Measured for ${m.seconds.toFixed(0)} seconds.` : "Measuring takes 10 seconds and shows which mods are busy.";
+    const row = (name) => {
+      const seen = measured.get(name);
+      const bad = trouble(name);
+      const { timers, data } = info(name);
+      const figure = (value, text) => (seen && value >= 0.05 ? text(value) : "–");
+      const rate = (v) => `${v.toFixed(1)}/s`;
+      const color = (value) => (value >= 0.05 ? t.foreground : t.dim);
+      return this.row(t, {
+        id: `mod/${name}`,
+        dot: bad.length ? t.working : null,
+        title: name,
+        detail: bad.join(" · "),
+        detailColor: t.working,
+        cells: [
+          this.cell(t, figure(seen?.scriptPercent, percent), 52, color(seen?.scriptPercent)),
+          this.cell(t, figure(seen?.rendersPerSec, rate), 70, color(seen?.rendersPerSec)),
+          this.cell(t, figure(seen?.execsPerSec, rate), 82, color(seen?.execsPerSec)),
+        ],
+        body: () => {
+          const lines = [
+            ...(seen?.commands.slice(0, 5).map(([label, n]) => `Ran ${label} ${n} times`) ?? []),
+            ...(seen ? [`Woke up ${seen.callbacksPerSec.toFixed(1)} times a second; slowest redraw ${seen.slowest.toFixed(1)} ms`] : []),
+            ...(timers.length ? [`Timers in its code: every ${timers.join(", ")} ms`] : []),
+            ...(data || shared.get(name) ? [`Stores ${bytes(data + (shared.get(name) ?? 0))} on disk`] : []),
+            ...(copies.get(name) > 1 ? [`${copies.get(name)} copies open`] : []),
+          ];
+          return (lines.length ? lines : ["Nothing to report."]).map((line) => div().text_size(12).text_color(t.muted).child(line));
+        },
+      });
+    };
+    const unnamed = m && m.unnamedPercent >= 0.1 ? [this.row(t, {
+      id: "mod/?",
+      dot: m.unnamedPercent > LIMITS.scriptPercent ? t.working : null,
+      title: "Timers of unknown mods",
+      detail: `${m.unnamedPerSec.toFixed(0)} ticks a second, all mods together`,
+      cells: [this.cell(t, percent(m.unnamedPercent), 52), this.cell(t, "–", 70, t.dim), this.cell(t, "–", 82, t.dim)],
+      body: () => ["Timers started before measuring don't say whose they are.", "To find out, press Reload all in Mod Manager while measuring, then measure again."]
+        .map((line) => div().text_size(12).text_color(t.muted).child(line)),
+    })] : [];
     return [
       h_flex().pt(12).gap(12).items_center()
-        .child(this.button(t, "hm-measure", this.capture ? "Measuring…" : m ? "Measure again" : "Measure mods", (cx) => this.measure(cx)))
-        .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(
-          this.capture ? `Use Herdr as usual for ${CAPTURE_MS / 1000} seconds.`
-            : m ? `Measured over ${m.seconds.toFixed(0)} s: ${percent(m.mods.reduce((n, mod) => n + mod.scriptPercent, 0))} CPU in mod code, plus ${percent(m.unnamedPercent)} in ${m.unnamedPerSec.toFixed(0)} timer ticks/s without a name. A mod reloaded while measuring gets its timers named.`
-              : "Mods share Herdr's process. Measuring watches them for 10 seconds to tell them apart.")),
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(status))
+        .when(!this.capture, (el) => el.child(this.button(t, "hm-measure", m ? "Measure again" : "Measure", (cx) => this.measure(cx)))),
       ...(this.measureError ? [this.note(t, this.measureError, t.blocked)] : []),
-      this.headings(t, "Mod", columns),
-      ...names.map((name) => {
-        const seen = measured.get(name);
-        const problems = seen ? modProblems(seen) : [];
-        const { timers, data } = info(name);
-        const count = copies.get(name) ?? 0;
-        const figure = (value, text) => (m && !this.capture ? (value ? text(value) : "0") : "–");
-        return this.row(t, {
-          id: `mod/${name}`,
-          dot: problems.length ? t.blocked : null,
-          title: name,
-          badge: count > 1 ? `${count} copies` : null,
-          detail: problems.length ? problems.join(" · ")
-            : timers.length ? `Fastest timer in its code: ${timers[0]} ms` : "No repeating timer in its code",
-          detailColor: problems.length ? t.blocked : t.muted,
-          cells: [
-            this.cell(t, figure(seen?.scriptPercent, percent), 56),
-            this.cell(t, figure(seen?.callbacksPerSec, (v) => `${v.toFixed(1)}/s`), 60),
-            this.cell(t, figure(seen?.rendersPerSec, (v) => `${v.toFixed(1)}/s`), 64),
-            this.cell(t, figure(seen?.execsPerSec, (v) => `${v.toFixed(1)}/s`), 76),
-          ],
-          body: () => {
-            const lines = [
-              ...(seen ? [`CPU: ${percent(seen.drawPercent)} drawing, ${percent(seen.callbackPercent)} in timers and clicks. Slowest redraw: ${seen.slowest.toFixed(1)} ms`] : []),
-              ...(seen?.commands.slice(0, 8).map(([label, n]) => `Ran ${n}×: ${label}`) ?? []),
-              ...(timers.length ? [`Timers in its code: ${timers.join(", ")} ms`] : []),
-              ...(data ? [`Files on disk: ${bytes(data)}`] : []),
-              ...(shared.get(name) ?? []).map((line) => `In shared.json: ${line}`),
-            ];
-            return (lines.length ? lines : ["Nothing else to report."]).map((line) =>
-              div().text_size(12).text_color(t.muted).child(line));
-          },
-        });
-      }),
-    ];
-  }
-
-  backgroundRows(t, model) {
-    const own = (id, title, detail, item, processes) => this.row(t, {
-      id, title, detail, cells: this.usageCells(t, item), body: () => (processes.length ? this.processList(t, processes) : [this.note(t, "No process right now.")]),
-    });
-    const blank = { cpu: model.app?.spawned, mem: null, read: null, written: null };
-    return [
-      this.headings(t, "Left their terminal", this.usageColumns()),
-      ...(model.detached.length ? [] : [this.note(t, "None. Every program is still under the terminal that started it.")]),
-      ...this.sorted(model.detached).map((d) => this.row(t, {
-        id: d.id,
-        dot: d.ended ? t.blocked : t.idle,
-        title: d.name,
-        badge: d.machine,
-        detail: `From ${d.terminal}, ${d.ended ? "which ended" : "still open"} · running for ${duration(d.age)}`,
-        detailColor: d.ended ? t.blocked : t.muted,
-        cells: this.usageCells(t, d),
-        body: () => [
-          div().text_size(12).text_color(t.muted).child(d.root.args),
-          ...this.processList(t, d.processes),
-          h_flex().pt(4).child(this.button(t, `hm-quit-${d.id}`, this.confirming === d.id ? "Click again to end it" : "End process",
-            (cx) => this.confirm(d.id, () => this.endDetached(d, cx), cx), t.blocked)),
-        ],
-      })),
-      this.headings(t, "Herdr itself", this.usageColumns()),
-      ...(model.app ? [
-        own("self/app", "Herdr window", "The app and every mod in it", model.app, []),
-        own("self/commands", "Commands mods run", "Short programs such as git, added up after they end", blank, model.app.children),
+      ...(m ? [this.headings(t, "Mod", [["CPU", 52], ["Redraws", 70], ["Commands", 82]])] : []),
+      ...unnamed,
+      ...(m ? names.filter((name) => !isQuiet(name)).map(row) : []),
+      ...(quiet.length ? [
+        div().id("hm-quiet").py(8).cursor_pointer().text_size(12).text_color(t.accent)
+          .on_click((_e, cx) => this.toggle("quiet-mods", cx))
+          .child(showAll ? "Hide quiet mods" : `Show ${quiet.length} quiet ${quiet.length === 1 ? "mod" : "mods"}`),
+        ...(showAll ? quiet.map(row) : []),
       ] : []),
-      ...(model.core ? [own("self/core", "herdr-core", "Keeps terminals alive, and the links to other machines", model.core, model.core.processes)] : []),
-      ...(this.storage ? [this.note(t, `shared.json, rewritten whenever a mod saves shared state: ${bytes(this.storage.shared.size)}`)] : []),
     ];
   }
 }

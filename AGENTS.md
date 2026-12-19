@@ -9,8 +9,10 @@ Source of the `herdr-monitor` Herdr app mod. After any change run `node --test t
 
 Rules:
 
-- The capture wraps undocumented engine globals (`__prepare_theme`, `__div`, `__host_async_call`…). Keep it user-started, time-limited and self-removing, and never let its bookkeeping throw into a mod. Don't try to get around the prototypes Herdr freezes.
+- The capture wraps undocumented engine globals (`__prepare_theme`, `__div`, `__host_async_call`…). Keep it started by the person (the button, or opening Mods), time-limited and self-removing, and never let its bookkeeping throw into a mod. Don't try to get around the prototypes Herdr freezes.
 - Don't poll when the copy isn't visible. This mod must stay cheaper than what it measures.
+- Problems come first and once: a row is under **Needs a look** or under **Running normally**, never both. Color means a problem, not a status.
+- `cpuLevel`'s limits are repeated in `monitorButton` of `usage-status`, which colors the icon; change both.
 - `mod.open` toggles the dialog: a second call closes it.
 - Agent Chat's hidden terminals are legitimate while the pane in their `agent-chat.owner` label exists.
-- `herdr-app check` skips the readings, so also look at the live window: `herdr-app do herdr-monitor.agents` (or `mods`, `background`, `measure`) while it is open, then `herdr-app shot`.
+- `herdr-app check` skips the readings, so also look at the live window: `herdr-app do herdr-monitor.overview` (or `mods`, `measure`) while it is open, then `herdr-app shot`.

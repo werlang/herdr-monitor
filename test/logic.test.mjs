@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { commandName, bytes, findings, groupProcesses, modsInUse, placeOf, totals, withRates } from "../mods/herdr-monitor/logic.js";
+import { byUse, commandName, bytes, cpuLevel, problems, groupProcesses, modsInUse, placeOf, totals, withRates } from "../mods/herdr-monitor/logic.js";
 import { commandLabel, modFromStack, startCapture } from "../mods/herdr-monitor/profiler.js";
 
 const proc = (pid, ppid, more = {}) => ({ pid, ppid, start: pid * 10, cpu: 0, childCpu: 0, mem: 1, read: 0, written: 0, args: "x", role: null, detached: null, ...more });
@@ -43,20 +43,29 @@ test("a terminal is hidden only when its machine's layout is known", () => {
   assert.equal(kind("rpi/t2"), "unknown");
 });
 
-test("warnings name the bad cases and leave a healthy agent alone", () => {
-  const base = { name: "a", status: "working", statusMs: 1, cpu: 5, mem: 1, written: 0, count: 1, place: { kind: "pane" } };
-  const run = (agent, more = {}) => findings({ agents: [{ ...base, id: "t1", ...agent }], detached: [], app: null, now: 3_600_000, ...more }).map((f) => [f.level, f.text]);
-  assert.deepEqual(run({}), []);
-  assert.deepEqual(run({ place: { kind: "hidden" }, status: "idle" }), [[2, "a is hidden and idle"]]);
-  assert.deepEqual(run({ status: "done", cpu: 40 }), [[2, "a says done but uses 40% CPU"]]);
-  assert.deepEqual(run({ place: { kind: "hidden" }, status: null }), [], "a plain hidden program is not an agent");
-  assert.deepEqual(run({ cpu: 120 }, { detached: [{ id: "d", name: "srv", ended: true, terminal: "t9", age: 60, mem: 1, cpu: 0 }] }).map(([level]) => level), [2, 1], "worst first");
+test("problems cover the bad cases and leave a healthy agent alone", () => {
+  const base = { id: "t1", status: "working", statusMs: 1, cpu: 5, mem: 1, written: 0, place: { kind: "pane" } };
+  const check = (agent, more = {}) => Object.fromEntries(problems({ agents: [{ ...base, ...agent }], detached: [], herdr: { cpu: 25 }, now: 3_600_001, ...more }));
+  assert.deepEqual(check({}), {});
+  assert.deepEqual(check({ place: { kind: "hidden" }, status: "idle", cpu: 40 }), { t1: { level: 2, reasons: ["Hidden and idle for 1h", "Idle, but using CPU"] } });
+  assert.deepEqual(check({ place: { kind: "hidden" }, status: null }), {}, "a plain hidden program is not an agent");
+  assert.equal(check({ cpu: 120 }).t1.level, 1);
+  assert.deepEqual(check({}, { detached: [{ id: "d", age: 60, cpu: 0 }], herdr: { cpu: 80 } }), {
+    d: { level: 2, reasons: ["Left running for 1m after its terminal closed"] },
+    herdr: { level: 1, reasons: ["Busier than usual: check the mods"] },
+  });
+});
+
+test("levels and an order that ignores small changes", () => {
+  assert.deepEqual([null, 59, 60, 149, 150].map(cpuLevel), [0, 0, 1, 1, 2]);
+  const list = [{ n: "a", cpu: 1, mem: 5 }, { n: "b", cpu: 2, mem: 9 }, { n: "c", cpu: 50, mem: 1 }, { n: "d", cpu: null, mem: 2 }];
+  assert.deepEqual(list.sort(byUse).map((i) => i.n), ["c", "b", "a", "d"]);
 });
 
 test("names, sizes and mods in the layout", () => {
-  assert.equal(commandName("/opt/x/opencode.exe serve --service"), "opencode serve --service");
+  assert.equal(commandName("/opt/x/opencode.exe serve --service"), "opencode serve");
   assert.equal(commandName("node /a/b/playwright-mcp"), "playwright-mcp");
-  assert.equal(commandName("/Users/me/Herdr Core.app/Contents/MacOS/herdr-core hold --socket /a/b.sock"), "herdr-core hold --socket");
+  assert.equal(commandName("/Users/me/Herdr Core.app/Contents/MacOS/herdr-core hold --socket /a/b.sock"), "herdr-core hold");
   assert.deepEqual([bytes(512), bytes(1536), bytes(466 * 1024 ** 2)], ["512 B", "1.5 KB", "466 MB"]);
   const layout = { children: [{ content: { mod: "files" } }, { content: { tab: "active", pane: { header: { content: { mod: "pane" } } } } }] };
   assert.deepEqual([...modsInUse(layout, [{ mod: "chat" }, { terminal: "t1" }])], [["files", 1], ["pane", 2], ["chat", 1]]);

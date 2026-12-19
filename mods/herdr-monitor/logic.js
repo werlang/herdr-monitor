@@ -5,7 +5,7 @@
 export const LIMITS = {
   restingCpu: 15,
   busyCpu: 90,
-  appCpu: 20,
+  appCpu: 50,
   memory: 1.5 * 1024 ** 3,
   write: 5 * 1024 ** 2,
   hiddenRestMs: 30 * 60_000,
@@ -106,7 +106,7 @@ export function groupProcesses(processes, terminals) {
 /** Full address of a terminal named by a process on `machine`. */
 export const addressOn = (machine, id) => (machine ? `${machine}/${id}` : id);
 
-/** A command line as a person would name it: "opencode serve --service". */
+/** A command line as a person would name it: "opencode serve". */
 export function commandName(args) {
   const core = args.match(/\/herdr-core(?= |$)(.*)$/);
   const words = (core ? `herdr-core${core[1]}` : args).trim().split(/\s+/);
@@ -118,7 +118,8 @@ export function commandName(args) {
     name = base(rest[0]);
     rest = rest.slice(1);
   }
-  return [name, ...rest.slice(0, 2).map((w) => (w.includes("/") ? base(w) : w))].join(" ").slice(0, 60);
+  const word = rest.find((w) => !w.startsWith("-"));
+  return [name, ...(word ? [base(word)] : [])].join(" ").slice(0, 60);
 }
 
 /** Names of the mods the layout and the panes hold, with how many copies. */
@@ -139,32 +140,48 @@ export function modsInUse(layout, panes) {
 }
 
 /**
- * Everything that deserves a look, worst first.
- * @param {{agents: object[], detached: object[], app: object | null, now: number}} state
+ * How busy Herdr is as a whole: 0 calm, 1 busy, 2 heavy. 100 is one full core.
+ * The status-bar icon (`monitorButton` in usage-status) uses the same limits.
  */
-export function findings({ agents, detached, app, now }) {
-  const found = [];
-  const add = (level, id, text, why) => found.push({ level, id, text, why });
+export const cpuLevel = (cpu) => (cpu >= 150 ? 2 : cpu >= 60 ? 1 : 0);
+
+/**
+ * What needs a look: id -> { level, reasons }, where level 2 is worse than 1.
+ * @param {{agents: object[], detached: object[], herdr: object | null, now: number}} state
+ */
+export function problems({ agents, detached, herdr, now }) {
+  const found = new Map();
+  const add = (level, id, reason) => {
+    const entry = found.get(id) ?? { level, reasons: [] };
+    entry.level = Math.max(entry.level, level);
+    entry.reasons.push(reason);
+    found.set(id, entry);
+  };
   for (const a of agents) {
     const resting = RESTING.has(a.status);
     const rested = a.statusMs ? now - a.statusMs : 0;
-    if (a.place.kind === "lost") add(2, a.id, `${a.name} is running without its chat`, "Its Agent Chat pane was closed");
+    if (a.place.kind === "lost") add(2, a.id, "Still running, but its chat was closed");
     else if (a.place.kind === "hidden" && a.status) {
-      if (resting && rested > LIMITS.hiddenRestMs) add(2, a.id, `${a.name} is hidden and idle`, `Nothing on screen shows it; idle for ${duration(rested / 1000)}`);
-      else add(1, a.id, `${a.name} is running hidden`, "No pane shows this agent");
+      if (resting && rested > LIMITS.hiddenRestMs) add(2, a.id, `Hidden and idle for ${duration(rested / 1000)}`);
+      else add(1, a.id, "Running hidden");
     }
-    if (resting && a.cpu > LIMITS.restingCpu) add(2, a.id, `${a.name} says ${a.status} but uses ${percent(a.cpu)} CPU`, "An agent at rest should be near zero");
-    else if (a.cpu > LIMITS.busyCpu) add(1, a.id, `${a.name} uses ${percent(a.cpu)} CPU`, "About a full core or more");
-    if (a.mem > LIMITS.memory) add(1, a.id, `${a.name} holds ${bytes(a.mem)} of memory`, a.count === 1 ? "In one process" : `Across ${a.count} processes`);
-    if (a.written > LIMITS.write) add(1, a.id, `${a.name} writes ${bytes(a.written)}/s to disk`, "Sustained writing");
+    if (resting && a.cpu > LIMITS.restingCpu) add(2, a.id, "Idle, but using CPU");
+    else if (a.cpu > LIMITS.busyCpu) add(1, a.id, "Using a full core");
+    if (a.mem > LIMITS.memory) add(1, a.id, "High memory");
+    if (a.written > LIMITS.write) add(1, a.id, "Writing a lot to disk");
   }
   for (const d of detached) {
-    if (d.ended) add(2, d.id, `${d.name} outlived its terminal`, `${d.terminal} ended; still running after ${duration(d.age)}, ${bytes(d.mem)}`);
-    if (d.cpu > LIMITS.restingCpu) add(2, d.id, `${d.name} uses ${percent(d.cpu)} CPU in the background`, "It left the terminal that started it");
+    add(2, d.id, `Left running for ${duration(d.age)} after its terminal closed`);
+    if (d.cpu > LIMITS.restingCpu) add(2, d.id, "Using CPU");
   }
-  if (app && app.cpu > LIMITS.appCpu) add(1, "app", `The Herdr window uses ${percent(app.cpu)} CPU`, "Mods run inside it: measure them to see which");
-  if (app && app.spawned > LIMITS.appCpu) add(1, "app", `Commands started by mods use ${percent(app.spawned)} CPU`, "Too short-lived to list: measure mods to see whose");
-  return found.sort((a, b) => b.level - a.level);
+  if (herdr && herdr.cpu > LIMITS.appCpu) add(1, "herdr", "Busier than usual: check the mods");
+  return found;
+}
+
+/** Busiest first, in steps of 5% so rows don't trade places on every reading. */
+export function byUse(a, b) {
+  const step = (item) => Math.round((item.cpu ?? 0) / 5);
+  return step(b) - step(a) || b.mem - a.mem;
 }
 
 /** Why a measured mod stands out, or [] when it behaves. */
