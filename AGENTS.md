@@ -1,6 +1,6 @@
 # herdr-monitor
 
-Source of the `herdr-monitor` Herdr app mod. After any change run `node --test test/*.test.mjs` and `./sync.sh`, which copies the mod to `~/.config/herdr-app/mods/` and checks it. Never edit the live folder.
+Source of the `herdr-monitor` Herdr app mod. After any change run `node --test test/*.test.mjs` and `./sync.sh`, which copies the mod to `~/.config/herdr-app/mods/` and checks it. Never edit the live folder. To publish, follow `.agents/skills/herdr-publish/SKILL.md`; bump `version` in `mod.json` with each release.
 
 - `sampler.py`: one reading of Herdr's processes (macOS and Linux), as cumulative counters. Standard library, Python 3.9. Read-only. It reads other processes' environments only to find `HC_TERMINAL_ID`; never output anything else from them. Remote machines get its source through `python3 -c`.
 - `logic.js`: rates, grouping, where a terminal is visible, warnings and their `LIMITS`. Pure, no `herdr` import.
