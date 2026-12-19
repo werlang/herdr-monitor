@@ -1,0 +1,12 @@
+{
+  "name": "herdr-monitor",
+  "version": "0.1.0",
+  "title": "Herdr Monitor",
+  "description": "CPU, memory and disk of Herdr's agents, mods and leftover processes",
+  "place": "none",
+  "overlay": { "kind": "dialog", "width": 860, "height": 680 },
+  "palette": [
+    { "title": "Herdr Monitor", "command": "mod.open", "args": { "name": "herdr-monitor" }, "words": "system cpu memory disk process agents mods task manager" },
+    { "title": "Herdr Monitor in a tab", "command": "tab.new", "args": { "name": "Monitor", "mod": "herdr-monitor" }, "words": "system cpu memory disk process" }
+  ]
+}
