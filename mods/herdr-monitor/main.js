@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, appHome, checking, closeOverlay, exec, layout, machines, nextCommand, panes, props, readTextFile, run, settings, spaces, terminals, theme, window } from "herdr";
-import { addressOn, bytes, byUse, commandName, cpuLevel, duration, groupProcesses, LIMITS, modProblems, modsInUse, percent, placeOf, problems, totals, withRates } from "./logic.js";
+import { addressOn, bytes, byUse, commandName, cpuLevel, duration, groupProcesses, LIMITS, modProblems, modsInUse, percent, placeOf, problems, totals, windowCommands, withRates } from "./logic.js";
 import { startCapture } from "./profiler.js";
 
 const POLL_MS = 3000;
@@ -154,7 +154,7 @@ export default class HerdrMonitor extends View {
         const window = groups.app.filter((p) => p.role === "app");
         const sum = totals(own);
         const spawned = window.reduce((n, p) => n + (p.spawned ?? 0), 0);
-        model.herdr = { ...sum, cpu: sum.cpu == null ? null : sum.cpu + spawned, kind: "herdr", id: "herdr", name: "Herdr", machine, window: totals(window), spawned, core: totals(groups.core) };
+        model.herdr = { ...sum, cpu: sum.cpu == null ? null : sum.cpu + spawned, kind: "herdr", id: "herdr", name: "Herdr", machine, window: totals(window), spawned, commands: windowCommands(groups.app), core: totals(groups.core) };
       }
     }
     model.problems = problems({ ...model, herdr: this.recent.length === 3 ? { cpu: Math.min(...this.recent) } : null, now: Date.now() });
@@ -365,10 +365,23 @@ export default class HerdrMonitor extends View {
       .when(open, (el) => el.child(v_flex().pl(34).pb(10).gap(5).children(body())));
   }
 
-  detailLine(t, label, item) {
-    return h_flex().gap(8).text_size(12).text_color(t.muted)
+  detailLine(t, label, item, indent = 0) {
+    return h_flex().gap(8).pl(indent).text_size(12).text_color(t.muted)
       .child(div().flex_1().min_w(0).truncate().child(label))
       .children(this.usageCells(t, item));
+  }
+
+  /**
+   * Commands the window started that outlive a reading, summed, then the busy
+   * ones by name, so the lines above add up to the Herdr row.
+   */
+  commandLines(t, commands) {
+    if (!commands.length) return [];
+    const busy = commands.filter((c) => (c.cpu ?? 0) >= 1 || (c.read ?? 0) + (c.written ?? 0) >= 1024 ** 2).sort(byUse);
+    return [
+      this.detailLine(t, "Longer commands run by mods", totals(commands)),
+      ...busy.slice(0, 4).map((c) => this.detailLine(t, c.name, c, 14)),
+    ];
   }
 
   endButton(t, item) {
@@ -413,6 +426,7 @@ export default class HerdrMonitor extends View {
       ? [
         this.detailLine(t, "Window and mods", item.window),
         this.detailLine(t, "Short commands run by mods (git, ssh…)", { cpu: item.spawned }),
+        ...this.commandLines(t, item.commands),
         this.detailLine(t, "Terminal server", item.core),
         ...(this.storage ? [this.note(t, `Shared state on disk: ${bytes(this.storage.shared.size)}`)] : []),
       ]

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { byUse, commandName, bytes, cpuLevel, problems, groupProcesses, modsInUse, placeOf, totals, withRates } from "../mods/herdr-monitor/logic.js";
+import { byUse, commandName, bytes, cpuLevel, problems, groupProcesses, modsInUse, placeOf, totals, windowCommands, withRates } from "../mods/herdr-monitor/logic.js";
 import { commandLabel, modFromStack, startCapture } from "../mods/herdr-monitor/profiler.js";
 
 const proc = (pid, ppid, more = {}) => ({ pid, ppid, start: pid * 10, cpu: 0, childCpu: 0, mem: 1, read: 0, written: 0, args: "x", role: null, detached: null, ...more });
@@ -121,4 +121,23 @@ test("an abandoned capture removes itself, and an unknown engine is refused", ()
   assert.throws(() => startCapture({ scope: {} }), /no __prepare_theme/);
   assert.equal(modFromStack("at f (native)"), null);
   assert.equal(commandLabel(["/usr/bin/git", ["-C", "/a b", "status"]]), "git status");
+});
+
+test("windowCommands sums a command's children under the command the window ran", () => {
+  const list = [
+    { pid: 1, ppid: 0, role: "app", args: "/Applications/Herdr.app/Contents/MacOS/Herdr", cpu: 20, mem: 100 },
+    { pid: 2, ppid: 1, role: null, args: "bash /h/.config/herdr-app/mods/agent-economics/collect.sh /h/.config/herdr-app", cpu: 5, mem: 3, read: 10 },
+    { pid: 3, ppid: 2, role: null, args: "jq -c select(.type)", cpu: 90, mem: 20, read: 90 },
+    { pid: 4, ppid: 3, role: null, args: "xargs -0 jq", cpu: 1, mem: 1 },
+    { pid: 5, ppid: 1, role: "core", args: "/h/.local/bin/herdr-core connect", cpu: 0, mem: 4 },
+  ];
+  const found = windowCommands(list);
+  assert.equal(found.length, 2);
+  const collector = found.find((c) => c.root.pid === 2);
+  assert.equal(collector.name, "agent-economics: collect.sh");
+  assert.equal(collector.cpu, 96);
+  assert.equal(collector.read, 100);
+  assert.equal(collector.count, 3);
+  assert.equal(found.find((c) => c.root.pid === 5).name, "herdr-core connect");
+  assert.deepEqual(windowCommands([list[0]]), []);
 });

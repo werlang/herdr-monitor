@@ -122,6 +122,33 @@ export function commandName(args) {
   return [name, ...(word ? [base(word)] : [])].join(" ").slice(0, 60);
 }
 
+/**
+ * What the window started and is still running, one entry per command it ran,
+ * with that command's children summed in: `collect.sh` and the `jq` it pipes
+ * into count as one. A script under `mods/<name>/` is named after its mod.
+ * @param {object[]} processes the window's group: the window and its descendants
+ */
+export function windowCommands(processes) {
+  const byPid = new Map(processes.map((p) => [p.pid, p]));
+  const groups = new Map();
+  for (const p of processes) {
+    if (p.role === "app") continue;
+    let root = p;
+    const seen = new Set([p.pid]);
+    for (let up = byPid.get(p.ppid); up && up.role !== "app" && !seen.has(up.pid); up = byPid.get(up.ppid)) {
+      seen.add(up.pid);
+      root = up;
+    }
+    if (!groups.has(root.pid)) groups.set(root.pid, { root, processes: [] });
+    groups.get(root.pid).processes.push(p);
+  }
+  return [...groups.values()].map(({ root, processes: list }) => {
+    const mod = root.args.match(/\/mods\/([^/\s]+)\//)?.[1];
+    const name = commandName(root.args);
+    return { ...totals(list), name: mod ? `${mod}: ${name.split(" ")[0]}` : name, root };
+  });
+}
+
 /** Names of the mods the layout and the panes hold, with how many copies. */
 export function modsInUse(layout, panes) {
   const copies = new Map();
